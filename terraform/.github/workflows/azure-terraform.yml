@@ -1,0 +1,137 @@
+
+name: 'Azure Terraform GitOps'
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+
+env:
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_WORKING_DIR: ./terraform
+  SN_INSTANCE_URL: ${{ secrets.SN_INSTANCE_URL }}
+  SN_USERNAME: ${{ secrets.SN_USERNAME }}
+  SN_PASSWORD: ${{ secrets.SN_PASSWORD }}
+
+jobs:
+  terraform_plan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.x
+
+      - name: Terraform Init
+        id: init
+        run: terraform init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Format
+        id: fmt
+        run: terraform fmt -check
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Validate
+        id: validate
+        run: terraform validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Plan
+        id: plan
+        run: terraform plan -out=tfplan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Upload Terraform Plan Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: ${{ env.TF_WORKING_DIR }}/tfplan
+
+  terraform_apply:
+    runs-on: ubuntu-latest
+    needs: terraform_plan
+    environment:
+      name: production # This environment needs to be configured in GitHub repo settings for manual approval
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.x
+
+      - name: Download Terraform Plan Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: ${{ env.TF_WORKING_DIR }}
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Create ServiceNow Approval Request
+        id: sn_approval
+        run: |
+          APPROVAL_PAYLOAD='{
+            "short_description": "Terraform Deployment Approval for ${{ github.repository }}",
+            "description": "Terraform plan for commit ${{ github.sha }} in repository ${{ github.repository }}. Please review the plan artifact and approve/reject.",
+            "assigned_to": "your_approver_user_id", # Replace with actual ServiceNow user ID or group ID
+            "state": "requested" # Or whatever initial state your custom table uses for pending approval
+          }'
+          
+          RESPONSE=$(curl -X POST -H "Content-Type: application/json" \
+            -u "${{ env.SN_USERNAME }}:${{ env.SN_PASSWORD }}" \
+            -d "$APPROVAL_PAYLOAD" \
+            "${{ env.SN_INSTANCE_URL }}/api/now/table/u_terraform_approval") # Adjust table name as needed
+
+          SYS_ID=$(echo "$RESPONSE" | jq -r '.result.sys_id')
+          echo "ServiceNow Approval Request created with Sys ID: $SYS_ID"
+          echo "sys_id=$SYS_ID" >> $GITHUB_OUTPUT
+
+      - name: Wait for ServiceNow Approval
+        run: |
+          SYS_ID="${{ steps.sn_approval.outputs.sys_id }}"
+          if [ -z "$SYS_ID" ]; then
+            echo "No ServiceNow approval request Sys ID found. Exiting."
+            exit 1
+          fi
+
+          echo "Waiting for ServiceNow approval for request: $SYS_ID"
+          STATUS="requested" # Initial status
+          while [ "$STATUS" == "requested" ]; do # Adjust 'requested' to your pending state
+            echo "Checking status..."
+            RESPONSE=$(curl -X GET -H "Accept: application/json" \
+              -u "${{ env.SN_USERNAME }}:${{ env.SN_PASSWORD }}" \
+              "${{ env.SN_INSTANCE_URL }}/api/now/table/u_terraform_approval/$SYS_ID") # Adjust table name
+
+            STATUS=$(echo "$RESPONSE" | jq -r '.result.state') # Adjust 'state' to your approval status field
+            echo "Current status: $STATUS"
+
+            if [ "$STATUS" == "approved" ]; then # Adjust 'approved' to your approved state
+              echo "ServiceNow approval granted. Proceeding with Terraform apply."
+              break
+            elif [ "$STATUS" == "rejected" ]; then # Adjust 'rejected' to your rejected state
+              echo "ServiceNow approval rejected. Aborting Terraform apply."
+              exit 1
+            fi
+            sleep 30 # Wait for 30 seconds before checking again
+          done
+
+      - name: Terraform Init
+        id: init
+        run: terraform init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve tfplan
+        working-directory: ${{ env.TF_WORKING_DIR }}
